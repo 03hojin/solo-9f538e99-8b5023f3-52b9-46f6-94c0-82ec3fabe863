@@ -6,9 +6,15 @@
 模型约定：
 - 预置 3 台来宾，每台 4 页，每页 4 KiB，正文跨来宾重复；
 - 物理页池有上限；来宾页、合并后的共享页、扫描器留存的正文都占物理页；
-- 扫描按批进行，每批有读页上限（>= 2），重读与续作校验都计入当批额度；
-- 候选比对完成后批次自动暂停，来宾照常读写；续作时逐页重读校验，
-  未改动的相同候选照常合并，正文已变的不得合并；
+- 扫描按批进行，每批有读页上限（>= 2）；扫描读与续作重读合计不超过当批额度；
+- 每个来宾页带一个正文版本号：扫描或校验时记下正文 hash 与版本。候选比对完成后
+  批次自动暂停，来宾照常读写；续作时，版本未变的候选直接沿用扫描时的校验结果
+  （不再重复读页），版本已变的候选必须重读校验——重读后正文仍相同才可合并，
+  已变的不得合并，等后续扫描重新归组；
+- 因此即使每批暂停时都有别的页被改写，未改动且正文相同的来宾页也会在有限批次内
+  合并到同一个物理页；
+- 扫描留存只保留仍有来宾页在用的正文：来宾页改写后不再被任何页引用的留存会
+  在下一批扫描前释放，保证留存空间用于真正可能合并的正文；
 - 共享页改写 = 写时复制（只影响对应来宾，需要 1 个空闲物理页）；
   独占页原地改写（没有空位也能写）；空间不足写失败时正文与页位照旧。
 """
@@ -59,12 +65,13 @@ INITIAL = [
 
 
 class PhysPage:
-    __slots__ = ("kind", "content", "refcount", "reads")
+    __slots__ = ("kind", "content", "refcount", "version", "reads")
 
-    def __init__(self, kind: str, content: bytes):
+    def __init__(self, kind: str, content: bytes, version: int = 0):
         self.kind = kind          # "guest" 来宾页 | "retained" 扫描留存
         self.content = content    # 4 KiB
         self.refcount = 1         # guest 页：映射到它的来宾页数；>1 即共享（只读）
+        self.version = version    # guest 页：正文每次改写 +1，用于判定扫描后是否变过
         self.reads = 0            # 实读次数（来宾读 + 扫描读 + 续作校验读）
 
 
@@ -94,16 +101,19 @@ class Sim:
             self.quota = DEFAULT_QUOTA
             self.phys: list[PhysPage | None] = []
             self.guests = []
+            self.page_hash: dict[tuple[int, int], str] = {}  # 页 -> 当前正文hash（随读写维护）
             for gi in range(N_GUESTS):
                 pages = []
                 for label in INITIAL[gi]:
                     pid = self._alloc_slot()
                     self.phys[pid] = PhysPage("guest", PRESETS[label])
+                    self.page_hash[(gi, len(pages))] = content_hash(PRESETS[label])
                     pages.append({"phys": pid})
                 self.guests.append({"name": f"来宾{gi}", "pages": pages})
             self.retained: dict[str, int] = {}        # 正文hash -> 留存物理页
-            self.scanned_map: dict[tuple[int, int], str] = {}  # (来宾,页) -> 扫描时正文hash
+            self.verified: dict[tuple[int, int], tuple[str, int]] = {}  # 页 -> (已校验 hash, 版本)
             self.cursor = 0                            # 扫描游标（跨批保持）
+            self.ver_seq = 0                           # 正文版本号全局单调递增，避免复用
             self.batch: Batch | None = None            # 暂停中的批
             self.last_batch: Batch | None = None       # 最近完成的批（供展示）
             self.batch_no = 0
@@ -127,6 +137,31 @@ class Sim:
             self.phys.append(None)
             return len(self.phys) - 1
         return None
+
+    def _next_ver(self) -> int:
+        self.ver_seq += 1
+        return self.ver_seq
+
+    def _verify_read(self, gi: int, pi: int) -> tuple[str, int]:
+        """读一次页并记下校验状态；扫描与续作重读都经这里（读页额度由调用方计）。"""
+        pp = self.phys[self.guests[gi]["pages"][pi]["phys"]]
+        pp.reads += 1
+        hh = content_hash(pp.content)
+        self.page_hash[(gi, pi)] = hh
+        state = (hh, pp.version)
+        self.verified[(gi, pi)] = state
+        return state
+
+    def _prune_retained(self) -> int:
+        """释放已没有任何来宾页引用的留存正文（来宾页改写后正文不会再被合并）。
+
+        只查维护好的页 → 正文 hash 索引，不重新读取物理页。
+        """
+        live = set(self.page_hash.values())
+        dropped = [hh for hh in self.retained if hh not in live]
+        for hh in dropped:
+            self.phys[self.retained.pop(hh)] = None
+        return len(dropped)
 
     # ---------- 配置 ----------
 
@@ -167,6 +202,8 @@ class Sim:
             self.stats["guest_writes"] += 1
             if pp.refcount == 1:
                 pp.content = content  # 独占页原地改写：不需要空闲页
+                pp.version = self._next_ver()
+                self.page_hash[(gi, pi)] = content_hash(content)
                 self._log(f"来宾{gi} 页{pi}：独占页 P{pid} 原地改写")
                 return True, f"来宾{gi} 页{pi}：独占页 P{pid} 原地改写成功（无需空闲物理页）"
             slot = self._alloc_slot()  # 共享页写时复制：只影响对应来宾
@@ -175,9 +212,10 @@ class Sim:
                 self._log(f"来宾{gi} 页{pi}：写时复制无空闲物理页，写入失败")
                 return False, (f"来宾{gi} 页{pi}：共享页 P{pid} 写时复制需要 1 个空闲物理页，"
                                f"空间不足，写入失败，正文与页位保持不变")
-            self.phys[slot] = PhysPage("guest", content)
+            self.phys[slot] = PhysPage("guest", content, self._next_ver())
             pp.refcount -= 1
             vp["phys"] = slot
+            self.page_hash[(gi, pi)] = content_hash(content)
             self.stats["cow"] += 1
             self._log(f"来宾{gi} 页{pi}：共享页 P{pid} 写时复制 → 新物理页 P{slot}")
             return True, (f"来宾{gi} 页{pi}：共享页 P{pid} 写时复制 → 新物理页 P{slot}"
@@ -188,11 +226,9 @@ class Sim:
     def _scan_read(self, gi: int, pi: int, b: Batch) -> bool:
         pid = self.guests[gi]["pages"][pi]["phys"]
         pp = self.phys[pid]
-        pp.reads += 1
         b.reads_used += 1
         self.stats["scan_reads"] += 1
-        hh = content_hash(pp.content)
-        self.scanned_map[(gi, pi)] = hh
+        hh, _ = self._verify_read(gi, pi)
         b.scanned.append((gi, pi, hh))
         if hh not in self.retained:
             slot = self._alloc_slot()  # 扫描留存的正文也占物理页
@@ -206,9 +242,11 @@ class Sim:
         return True
 
     def _compare(self, b: Batch):
+        # 归组只依据"校验过且此后未改写"的页：正文变过的页不会被当成候选。
         groups: dict[str, list[tuple[int, int]]] = {}
-        for (gi, pi), hh in self.scanned_map.items():
-            groups.setdefault(hh, []).append((gi, pi))
+        for (gi, pi), (hh, ver) in self.verified.items():
+            if self.phys[self.guests[gi]["pages"][pi]["phys"]].version == ver:
+                groups.setdefault(hh, []).append((gi, pi))
         for hh in sorted(groups):
             members = sorted(groups[hh])
             if len(members) < 2:
@@ -218,7 +256,7 @@ class Sim:
                 continue  # 已经共享同一物理页，无需再合并
             b.candidates.append({"hash": hh, "members": members,
                                  "status": "待合并", "results": {}})
-        b.log.append(f"比对完成：{len(b.candidates)} 个候选组（基于扫描留存，含以往批次）")
+        b.log.append(f"比对完成：{len(b.candidates)} 个候选组（校验状态跨批保留）")
 
     def start_batch(self):
         with self.lock:
@@ -226,13 +264,17 @@ class Sim:
                 return False, f"第 {self.batch.no} 批比对后暂停中，请先继续或放弃"
             self.batch_no += 1
             b = Batch(self.batch_no, self.quota)
+            pruned = self._prune_retained()  # 已无引用的留存先释放，给本批扫描腾空间
+            if pruned:
+                b.log.append(f"释放 {pruned} 个已无来宾页引用的留存正文")
             n = 0
-            while b.reads_used < b.quota and n < TOTAL_PAGES:  # 重读也计入当批额度
+            while b.reads_used < b.quota and n < TOTAL_PAGES:  # 扫描读计入当批额度
                 gi, pi = divmod(self.cursor, PAGES_PER_GUEST)
-                self.cursor = (self.cursor + 1) % TOTAL_PAGES
                 n += 1
                 if not self._scan_read(gi, pi, b):
+                    self.cursor = (self.cursor + 1) % TOTAL_PAGES
                     break
+                self.cursor = (self.cursor + 1) % TOTAL_PAGES
             self._compare(b)
             b.phase = "paused"  # 候选比对完、尚未合并：暂停，来宾照常读写
             self.batch = b
@@ -248,34 +290,40 @@ class Sim:
             b = self.batch
             if b is None or b.phase != "paused":
                 return False, "当前没有暂停中的批次"
-            b.log.append(f"续作：逐页重读校验（计入本批额度 {b.reads_used}/{b.quota}）")
+            b.log.append(f"续作：扫描后未改动的候选沿用扫描校验；正文改过的逐页重读，"
+                         f"重读计入本批额度（{b.reads_used}/{b.quota}）")
             exhausted = False
             for grp in b.candidates:
                 if grp["status"] != "待合并":
                     continue
                 alive = []
-                verified_any = False
                 for (gi, pi) in grp["members"]:
-                    if b.reads_used >= b.quota:
-                        exhausted = True
-                        grp["results"][(gi, pi)] = "本批读页额度耗尽，顺延到后续批次"
-                        continue
-                    verified_any = True
                     pid = self.guests[gi]["pages"][pi]["phys"]
                     pp = self.phys[pid]
-                    pp.reads += 1
+                    # 扫描后正文没动过：扫描时记下的 hash 与版本都仍然有效，无需重读。
+                    if self.verified.get((gi, pi)) == (grp["hash"], pp.version):
+                        alive.append((gi, pi))
+                        grp["results"][(gi, pi)] = "扫描后未改动，沿用扫描校验"
+                        continue
+                    # 正文改过（或缺少校验记录）：必须重读重新校验才能合并。
+                    if b.reads_used >= b.quota:
+                        exhausted = True
+                        grp["results"][(gi, pi)] = "正文改过后需重读校验，本批额度耗尽，顺延"
+                        continue
                     b.reads_used += 1
                     self.stats["scan_reads"] += 1
-                    if content_hash(pp.content) != grp["hash"]:
+                    hh, _ = self._verify_read(gi, pi)
+                    if hh != grp["hash"]:
                         grp["results"][(gi, pi)] = "正文已变，不得合并"
                     else:
                         alive.append((gi, pi))
-                        grp["results"][(gi, pi)] = "校验一致"
+                        grp["results"][(gi, pi)] = "重读校验一致"
                 pids = []
                 for (gi, pi) in alive:
                     pid = self.guests[gi]["pages"][pi]["phys"]
                     if pid not in pids:
                         pids.append(pid)
+                merged = False
                 if len(alive) >= 2 and len(pids) >= 2:
                     target = pids[0]
                     freed = 0
@@ -292,18 +340,23 @@ class Sim:
                         vp["phys"] = target
                         self.phys[target].refcount += 1
                         grp["results"][(gi, pi)] += f"，并入 P{target}"
+                    # 并入后页指向目标物理页：更新校验状态到目标页的版本，
+                    # 避免下一批把"已校验且未再改写"的页误判为需要重读。
+                    tver = self.phys[target].version
+                    for (gi, pi) in alive:
+                        self.verified[(gi, pi)] = (grp["hash"], tver)
                     self.stats["merges"] += 1
                     self.stats["reclaimed"] += freed
+                    merged = True
                     grp["status"] = "已合并"
                     b.log.append(f"候选组 {grp['hash']} 合并到物理页 P{target}，回收 {freed} 页")
-                elif not verified_any:
-                    grp["status"] = "顺延（读页额度耗尽）"
-                elif alive:
-                    grp["status"] = "未合并（有效候选不足）"
-                else:
-                    grp["status"] = "未合并（正文均已变化）"
-                if exhausted:
-                    break
+                if not merged:
+                    if exhausted:
+                        grp["status"] = "顺延（读页额度耗尽）"
+                    elif alive:
+                        grp["status"] = "未合并（有效候选不足）"
+                    else:
+                        grp["status"] = "未合并（正文均已变化）"
             for grp in b.candidates:
                 if grp["status"] == "待合并":
                     grp["status"] = "顺延（读页额度耗尽）"
@@ -337,7 +390,7 @@ class Sim:
             for pid in self.retained.values():
                 self.phys[pid] = None
             self.retained.clear()
-            self.scanned_map.clear()
+            self.verified.clear()
             self._log(f"清空扫描留存 {n} 页，扫描游标不变")
             return True, f"已清空 {n} 个扫描留存页"
 

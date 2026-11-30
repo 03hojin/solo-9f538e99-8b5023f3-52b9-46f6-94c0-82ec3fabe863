@@ -2,8 +2,8 @@
 """KSM 本地演练 · 端到端冒烟测试（Flask test client，直接断言模拟器状态）。
 
 运行：python tests/smoke_test.py
-覆盖：扫描→暂停→暂停期间改写→续作合并、跨批合并、写时复制、
-      独占页无空位改写、空间不足写失败、读页额度、配置校验、重置。
+覆盖：扫描→暂停→暂停期间改写→续作合并/重校验、跨批合并、写时复制、
+      独占页无空位改写、空间不足写失败、读页额度与低额度收敛、配置校验、重置。
 """
 import os
 import sys
@@ -62,12 +62,16 @@ def main():
     ok, msg = sim.set_config(16, 24)
     check(not ok, "暂停期间禁止改配置")
 
-    print("[4] 续作：未改动候选照常合并，已改正文不得合并，续作计入本批额度")
+    print("[4] 续作：未改动候选照常合并，已改正文不得合并并重读校验")
     post(c, "/resume")
     done = sim.last_batch
     check(done is not None and done.phase == "done", "批次完成")
-    check(done.reads_used == 24, "续作校验读计入本批：12 + 12 = 24")
+    check(done.reads_used == 14, "只有正文改过的 2 页需重读：12 + 2 = 14（≤ 24）")
+    check(done.reads_used <= done.quota, "扫描读 + 续作校验读未超过本批额度")
     check(sim.stats["reclaimed"] == 7, "回收 7 页（ALPHA 2 + BRAVO 3 + CHARLIE 2）")
+    al = done.candidates[0]["results"]
+    check(any("正文已变" in r for r in al.values()), "改过正文的候选重读后被判不得合并")
+    check(any("沿用扫描校验" in r for r in al.values()), "未改动候选不再重复读页")
     check(gp(0, 0) == gp(1, 0) == gp(2, 2), "ALPHA 未改动三页合并为一份")
     check(sim.phys[gp(0, 0)].refcount == 3, "ALPHA 物理页引用数 3")
     check(gp(0, 2) != gp(0, 0), "暂停期间改写的 来宾0·页2 未被合并")
@@ -117,17 +121,35 @@ def main():
     ok, _ = sim.set_config(2, 24)
     check(not ok, "物理页上限不得低于实占")
 
-    print("[9] 小额度批次：续作读页额度耗尽则顺延，不硬合并")
+    print("[9] 小额度批次：正文改过后无额度重读则顺延，不硬合并")
     sim.reset_all()
     ok, _ = sim.set_config(16, 4)
     check(ok, "读页上限设为 4")
     post(c, "/scan")
     b3 = sim.batch
     check(b3.reads_used == 4 and len(b3.candidates) == 1, "扫描 4 页，ALPHA 成候选")
+    sim.write_page(0, 2, "暂停期间改掉 ALPHA 的一份")   # 候选成员正文变了
     post(c, "/resume")
-    check(sim.last_batch.reads_used == 4, "续作无额度可用")
-    check(sim.stats["reclaimed"] == 0, "额度耗尽：候选顺延，未合并")
+    check(sim.last_batch.reads_used == 4, "续作无额度可用（扫描已用满 4/4）")
+    check(sim.stats["reclaimed"] == 0, "额度耗尽：改过的候选不得合并、顺延")
     check(b3.candidates[0]["status"].startswith("顺延"), "候选组标记为顺延")
+    check(gp(0, 0) != gp(0, 2), "正文已变的两页仍各自独立")
+
+    print("[9b] 每批上限=2：反复扫描/续作，未改动的相同来宾页最终共用物理页")
+    sim.reset_all()
+    ok, _ = sim.set_config(16, 2)
+    check(ok, "读页上限设为 2")
+    trio = [(0, 0), (1, 0), (2, 2)]          # 三份相同 ALPHA
+    for i in range(8):
+        post(c, "/scan")
+        sim.write_page(0, 2, f"暂停期间另一个页被改写-{i}")   # 每次暂停都改写别的页
+        post(c, "/resume")
+    check(len({gp(*x) for x in trio}) == 1, "有限批次内三份 ALPHA 合并为同一物理页")
+    check(sim.phys[gp(0, 0)].refcount == 3, "ALPHA 共享页引用数 3")
+    check(sim.phys[gp(0, 0)].content == PRESETS["ALPHA"], "合并后正文保持不变")
+    check(sim.used() <= sim.phys_limit, "物理页实占未超过上限")
+    ok, _ = sim.write_page(0, 0, "共享后改写")
+    check(ok and gp(0, 0) != gp(1, 0), "合并后的共享页改写仍走写时复制")
 
     print("[10] 放弃本批")
     post(c, "/scan")

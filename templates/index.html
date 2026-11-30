@@ -54,7 +54,7 @@
 <body>
 <h1>KSM 本地演练 · 宿主机回收来宾重复内存页</h1>
 <p class="sub">3 台来宾 × 4 页 × 4 KiB，正文含重复。扫描按批进行：比对完候选后<strong>暂停</strong>（来宾照常读写），
-续作时逐页重读校验再合并。扫描留存的正文同样占物理页。</p>
+续作时扫描后未改动的候选沿用校验结果直接合并，正文改过的须重读校验后才能合并。扫描留存的正文同样占物理页。</p>
 
 {% with msgs = get_flashed_messages(with_categories=true) %}
   {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
@@ -122,7 +122,7 @@
       <span class="phase {{ 'paused' if batch.phase == 'paused' else 'done' }}">
         {{ {'paused':'已暂停（候选比对完，尚未合并）','done':'已完成','aborted':'已放弃','scan':'扫描中'}[batch.phase] }}
       </span>
-      · 本批实读 <b>{{ batch.reads_used }} / {{ batch.quota }}</b> 页（扫描读 + 续作校验读，重读计入）
+      · 本批实读 <b>{{ batch.reads_used }} / {{ batch.quota }}</b> 页（扫描读 + 续作校验读，重读计入；两者合计不超上限）
     </p>
     <p class="mut">本批扫描读过的页：{% for s in batch.scanned %}<span class="tag">{{ s }}</span>{% else %}无{% endfor %}</p>
     {% if batch.candidates %}

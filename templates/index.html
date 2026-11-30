@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KSM 本地演练 · 重复内存页回收</title>
+<style>
+  :root { --line:#d8dee4; --bg:#f6f8fa; --ink:#1f2328; --mut:#57606a; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--ink);
+         font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+  .sub { color:var(--mut); margin:0 0 18px; }
+  .grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  .card.wide { grid-column:1/-1; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th,td { border:1px solid var(--line); padding:4px 8px; text-align:left; vertical-align:top; }
+  th { background:#f0f3f6; white-space:nowrap; }
+  code,.hash { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+  .mut { color:var(--mut); }
+  .flash { border-radius:6px; padding:8px 12px; margin:0 0 10px; border:1px solid; }
+  .flash.ok { background:#dafbe1; border-color:#2da44e; }
+  .flash.err { background:#ffebe9; border-color:#cf222e; }
+  form.inline { display:inline-block; margin:2px 4px 2px 0; }
+  input,select,textarea { font:inherit; padding:4px 6px; border:1px solid var(--line); border-radius:6px; }
+  input[type=number] { width:90px; }
+  textarea { width:100%; height:64px; font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+  button { font:inherit; padding:5px 12px; border:1px solid #1f6feb; background:#1f6feb; color:#fff;
+           border-radius:6px; cursor:pointer; }
+  button.ghost { background:#fff; color:#1f6feb; }
+  button.warn { background:#fff; color:#cf222e; border-color:#cf222e; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .bar { height:10px; background:#eaeef2; border-radius:5px; overflow:hidden; margin:6px 0; }
+  .bar>i { display:block; height:100%; background:#1f6feb; }
+  .pid { display:inline-block; min-width:44px; text-align:center; border-radius:4px;
+         padding:1px 6px; font-family:ui-monospace,Menlo,monospace; font-size:12px;
+         border:1px solid rgba(0,0,0,.15); }
+  .tag { display:inline-block; border-radius:10px; padding:0 8px; font-size:12px;
+         border:1px solid var(--line); background:#f0f3f6; }
+  .tag.shared { background:#ddf4ff; border-color:#54aeff; }
+  .tag.excl { background:#dafbe1; border-color:#2da44e; }
+  .tag.ret { background:#fff8c5; border-color:#d4a72c; }
+  ul.log { margin:6px 0 0; padding-left:18px; max-height:180px; overflow:auto; }
+  ul.log li { font-size:12.5px; }
+  .kv { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:6px 14px; }
+  .kv div b { font-size:16px; }
+  .phase { font-weight:600; }
+  .phase.paused { color:#bf8700; }
+  .phase.done { color:#1a7f37; }
+</style>
+</head>
+<body>
+<h1>KSM 本地演练 · 宿主机回收来宾重复内存页</h1>
+<p class="sub">3 台来宾 × 4 页 × 4 KiB，正文含重复。扫描按批进行：比对完候选后<strong>暂停</strong>（来宾照常读写），
+续作时逐页重读校验再合并。扫描留存的正文同样占物理页。</p>
+
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
+{% endwith %}
+
+<div class="grid">
+
+  <div class="card">
+    <h2>① 配置</h2>
+    <form method="post" action="{{ url_for('config') }}">
+      <p>物理页上限 <input type="number" name="phys_limit" min="1" value="{{ phys_limit }}">
+         每批读页上限 <input type="number" name="quota" min="{{ min_quota }}" value="{{ quota }}">
+         <span class="mut">（至少 {{ min_quota }} 页）</span></p>
+      <p><button type="submit" {% if batch and batch.active %}disabled{% endif %}>应用配置</button></p>
+    </form>
+    <form class="inline" method="post" action="{{ url_for('reset_retained') }}">
+      <button type="submit" class="ghost" {% if batch and batch.active %}disabled{% endif %}>清空扫描留存</button>
+    </form>
+    <form class="inline" method="post" action="{{ url_for('reset_all') }}">
+      <button type="submit" class="warn">重置全部</button>
+    </form>
+    {% if batch and batch.active %}<p class="mut">批次暂停中：来宾可读写，配置与重置暂不可用。</p>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2>② 物理页实占</h2>
+    <div><b>{{ used }} / {{ phys_limit }}</b> 页在用，空闲 {{ free }} 页</div>
+    <div class="bar"><i style="width:{{ (used * 100 / phys_limit) | round(1) }}%"></i></div>
+    <p>
+      <span class="tag excl">来宾独占 {{ kinds.exclusive }}</span>
+      <span class="tag shared">来宾共享 {{ kinds.shared }}</span>
+      <span class="tag ret">扫描留存 {{ kinds.retained }}</span>
+    </p>
+  </div>
+
+  <div class="card">
+    <h2>③ 计数器</h2>
+    <div class="kv">
+      <div>来宾实读<br><b>{{ stats.guest_reads }}</b></div>
+      <div>来宾写<br><b>{{ stats.guest_writes }}</b></div>
+      <div>写时复制<br><b>{{ stats.cow }}</b></div>
+      <div>写失败(空间不足)<br><b>{{ stats.failed_writes }}</b></div>
+      <div>扫描实读累计<br><b>{{ stats.scan_reads }}</b></div>
+      <div>已完成批次<br><b>{{ stats.batches }}</b></div>
+      <div>合并组数<br><b>{{ stats.merges }}</b></div>
+      <div>回收物理页<br><b>{{ stats.reclaimed }}</b></div>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <h2>④ 扫描批次（候选比对完 → 暂停 → 续作合并）</h2>
+    <p>
+      <form class="inline" method="post" action="{{ url_for('scan') }}">
+        <button type="submit" {% if batch and batch.active %}disabled{% endif %}>扫描一批</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('resume') }}">
+        <button type="submit" {% if not (batch and batch.active) %}disabled{% endif %}>继续本批（合并）</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('abort') }}">
+        <button type="submit" class="warn" {% if not (batch and batch.active) %}disabled{% endif %}>放弃本批</button>
+      </form>
+    </p>
+    {% if batch %}
+    <p>第 {{ batch.no }} 批 · 阶段
+      <span class="phase {{ 'paused' if batch.phase == 'paused' else 'done' }}">
+        {{ {'paused':'已暂停（候选比对完，尚未合并）','done':'已完成','aborted':'已放弃','scan':'扫描中'}[batch.phase] }}
+      </span>
+      · 本批实读 <b>{{ batch.reads_used }} / {{ batch.quota }}</b> 页（扫描读 + 续作校验读，重读计入）
+    </p>
+    <p class="mut">本批扫描读过的页：{% for s in batch.scanned %}<span class="tag">{{ s }}</span>{% else %}无{% endfor %}</p>
+    {% if batch.candidates %}
+    <table>
+      <tr><th>候选组(正文hash)</th><th>状态</th><th>成员与续作校验结果</th></tr>
+      {% for c in batch.candidates %}
+      <tr>
+        <td class="hash">{{ c.hash }}</td>
+        <td>{{ c.status }}</td>
+        <td>{% for m in c.members %}<div><span class="tag">{{ m.label }}</span> {{ m.result }}</div>{% endfor %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="mut">本批无候选组。</p>{% endif %}
+    {% if batch.log %}<ul class="log">{% for line in batch.log %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
+    {% else %}<p class="mut">尚未运行任何批次。</p>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2>⑤ 来宾读 / 写（按来宾与页号）</h2>
+    <form method="post" action="{{ url_for('read') }}">
+      <p>读：
+        <select name="guest">{% for g in guests %}<option value="{{ g.no }}">{{ g.name }}</option>{% endfor %}</select>
+        <select name="page">{% for i in range(pages_per_guest) %}<option value="{{ i }}">页{{ i }}</option>{% endfor %}</select>
+        <button type="submit">读取</button>
+      </p>
+    </form>
+    <form method="post" action="{{ url_for('write') }}">
+      <p>写：
+        <select name="guest">{% for g in guests %}<option value="{{ g.no }}">{{ g.name }}</option>{% endfor %}</select>
+        <select name="page">{% for i in range(pages_per_guest) %}<option value="{{ i }}">页{{ i }}</option>{% endfor %}</select>
+      </p>
+      <p><textarea name="content" placeholder="新正文（规整为 4 KiB 一页）"></textarea></p>
+      <p><button type="submit">写入</button></p>
+    </form>
+    <p class="mut">共享页写入 = 写时复制（需 1 空闲页，只影响对应来宾）；独占页原地改写（无空位也可写）。</p>
+  </div>
+
+  <div class="card wide">
+    <h2>⑥ 来宾页 → 物理页映射（共享关系：同 P# 即同一份物理空间）</h2>
+    <table>
+      <tr><th>来宾</th><th>页号</th><th>物理页</th><th>状态</th><th>引用数</th><th>正文hash</th><th>正文预览</th><th>该物理页实读</th></tr>
+      {% for g in guests %}{% for p in g.pages %}
+      <tr>
+        {% if loop.first %}<td rowspan="{{ g.pages|length }}"><b>{{ g.name }}</b></td>{% endif %}
+        <td>页{{ p.no }}</td>
+        <td><span class="pid" style="background:{{ p.pid|pidcolor }}">P{{ p.pid }}</span></td>
+        <td>{% if p.shared %}<span class="tag shared">共享</span>{% else %}<span class="tag excl">独占</span>{% endif %}</td>
+        <td>{{ p.refcount }}</td>
+        <td class="hash">{{ p.hash }}</td>
+        <td>{{ p.preview }}</td>
+        <td>{{ p.reads }}</td>
+      </tr>
+      {% endfor %}{% endfor %}
+    </table>
+  </div>
+
+  <div class="card wide">
+    <h2>⑦ 物理页池（实占 / 实读）</h2>
+    <table>
+      <tr><th>物理页</th><th>用途</th><th>引用数</th><th>实读次数</th><th>正文hash</th><th>正文预览</th></tr>
+      {% for r in phys_rows %}
+      <tr>
+        <td><span class="pid" style="background:{{ r.pid|pidcolor }}">P{{ r.pid }}</span></td>
+        <td>{% if r.type == '空闲' %}<span class="mut">空闲</span>
+            {% elif r.type == '扫描留存' %}<span class="tag ret">扫描留存</span>
+            {% elif '共享' in r.type %}<span class="tag shared">{{ r.type }}</span>
+            {% else %}<span class="tag excl">{{ r.type }}</span>{% endif %}</td>
+        <td>{{ r.refcount if r.type != '空闲' else '' }}</td>
+        <td>{{ r.reads if r.type != '空闲' else '' }}</td>
+        <td class="hash">{{ r.hash }}</td>
+        <td>{{ r.preview }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+
+  <div class="card wide">
+    <h2>⑧ 事件日志</h2>
+    <ul class="log">{% for e in events %}<li>{{ e }}</li>{% else %}<li class="mut">暂无</li>{% endfor %}</ul>
+  </div>
+
+</div>
+</body>
+</html>
